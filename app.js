@@ -7,7 +7,8 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const app = $('#app');
 
-const COLORS = ['#d6331f', '#1f5fa8', '#2f8a4c', '#c98a0b', '#8a3fa0', '#e0662a', '#167a7a', '#b0306a'];
+const COLORS = ['#ff8fa3', '#7cc0f0', '#7fd3b2', '#ffc15e', '#b9a0f0', '#ff9f7a', '#6fcfd0', '#f59ad2'];
+const OLD_COLORS = ['#d6331f', '#1f5fa8', '#2f8a4c', '#c98a0b', '#8a3fa0', '#e0662a', '#167a7a', '#b0306a'];
 const PRESETS = ['ごはん部門', '景色部門', 'いきもの部門', 'かわいい部門', 'へんなもの部門', 'ふたり部門', '看板部門', '空部門', '甘いもの部門', 'ちいさいもの部門'];
 const DEFAULT_TITLE = '今俺たちを幸せにしてくれるもの選手権';
 
@@ -248,7 +249,7 @@ function roundName(r, R) {
 /* ============ 部門 ============ */
 function getDiv(id) {
   if (id === 'grand') {
-    if (!S.grand) S.grand = { id: 'grand', name: '総合優勝決定戦', color: '#c98a0b', entries: [], bracket: null };
+    if (!S.grand) S.grand = { id: 'grand', name: '総合優勝決定戦', color: '#ffc15e', entries: [], bracket: null };
     return S.grand;
   }
   return S.divisions.find(d => d.id === id);
@@ -314,7 +315,7 @@ function renderHome() {
 
   app.innerHTML = `
     <header class="poster">
-      <div class="rays"></div>
+      <div class="deco" aria-hidden="true"><span>♡</span><span>✦</span><span>♡</span><span>✦</span></div>
       <button class="edition" data-act="settings" aria-label="大会の設定">第<b>${esc(S.edition)}</b>回</button>
       <h1 class="title" data-act="settings">${phrases(S.title)}</h1>
       <div class="meta"><span>${esc(fmtDate(S.date))}</span><span class="live"><i></i>開催中</span></div>
@@ -519,7 +520,7 @@ function openMatch(d, r, i) {
     <button class="fighter" data-pick="${id}">
       <div class="f-photo"><img src="${e ? thumb(e.photo) : ''}" data-photo="${e ? e.photo : ''}" alt=""></div>
       <div class="f-cap">${esc(e ? e.caption || 'ひとことなし' : '削除済み')}${e && e.from ? `<small>${esc(e.from)}代表</small>` : ''}</div>
-      <div class="hanko">勝</div>
+      <div class="hanko">勝ち</div>
     </button>`;
   $$('.toast').forEach(t => t.remove());
   const el = document.createElement('div');
@@ -602,7 +603,7 @@ function showChampion(d) {
   const isG = d.id === 'grand';
   const el = document.createElement('div');
   el.className = 'champion';
-  const colors = ['#e0a91c', '#d6331f', '#fff4d6', '#1f5fa8', '#2f8a4c', '#f6d66a'];
+  const colors = ['#ff8fa3', '#ffd36e', '#7fd3b2', '#7cc0f0', '#b9a0f0', '#ffffff'];
   const bits = Array.from({ length: 70 }, () =>
     `<i style="left:${Math.random() * 100}%;background:${colors[Math.floor(Math.random() * colors.length)]};animation-delay:${(Math.random() * 1.6).toFixed(2)}s;animation-duration:${(2.6 + Math.random() * 2.4).toFixed(2)}s;--x:${Math.round(Math.random() * 160 - 80)}px;--s:${(0.6 + Math.random() * 0.8).toFixed(2)}"></i>`).join('');
   el.innerHTML = `
@@ -615,7 +616,7 @@ function showChampion(d) {
       <div class="ch-frame"><img src="${thumb(e.photo)}" data-photo="${e.photo}" alt=""><span class="crown">👑</span></div>
       <div class="ch-cap">${esc(e.caption || 'ひとことなし')}${e.from ? `<small>${esc(e.from)}代表</small>` : ''}</div>
       <div class="ch-date">${esc(fmtDate(S.date))}</div>
-      <button class="btn gold big" data-x>おめでとう！</button>
+      <button class="btn primary big" data-x>おめでとう！</button>
       <p class="ch-tip">スクショして記念に残そう</p>
     </div>`;
   $('#layer').appendChild(el);
@@ -1022,6 +1023,10 @@ window.addEventListener('hashchange', () => {
     console.error(e);
     S = defaultState();
     toast('この環境では保存できないかも（プライベートモード？）', 4000);
+  }
+  for (const d of S.divisions) {
+    const k = OLD_COLORS.indexOf(d.color);
+    if (k >= 0) d.color = COLORS[k];
   }
   await Promise.all([...new Set(allEntries().map(e => e.photo))].map(loadThumb));
   render();
