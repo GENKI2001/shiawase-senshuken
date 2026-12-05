@@ -1,4 +1,9 @@
-'use strict';
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
+import {
+  initializeFirestore, persistentLocalCache, persistentMultipleTabManager, memoryLocalCache,
+  doc, collection, onSnapshot, setDoc, updateDoc, deleteDoc, getDoc, writeBatch,
+} from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
+import { firebaseConfig } from './firebase-config.js';
 
 /* ============ 小道具 ============ */
 const $ = (s, el = document) => el.querySelector(s);
@@ -27,85 +32,148 @@ function fmtDate(s) {
   const d = new Date(+m[1], +m[2] - 1, +m[3]);
   return `${+m[1]}年${+m[2]}月${+m[3]}日（${'日月火水木金土'[d.getDay()]}）`;
 }
+// 大会の ID：リンクを知っている人だけが入れるように、推測できない長さにする
+function roomKey() {
+  const a = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  return [...crypto.getRandomValues(new Uint8Array(22))].map(x => a[x % a.length]).join('');
+}
+const lsGet = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch (e) { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* なくても動く */ } };
 
-/* ============ 保存（IndexedDB：端末の中だけ） ============ */
-const idb = (() => {
-  let p;
-  const open = () => p || (p = new Promise((res, rej) => {
-    const r = indexedDB.open('shiawase-senshuken', 1);
-    r.onupgradeneeded = () => {
-      const d = r.result;
-      d.createObjectStore('kv');
-      d.createObjectStore('photos');
-      d.createObjectStore('thumbs');
-    };
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  }));
-  const run = async (store, mode, fn) => {
-    const db = await open();
-    return new Promise((res, rej) => {
-      const t = db.transaction(store, mode);
-      const req = fn(t.objectStore(store));
-      t.oncomplete = () => res(req && req.result);
-      t.onerror = () => rej(t.error);
-      t.onabort = () => rej(t.error);
-    });
-  };
-  return {
-    get: (s, k) => run(s, 'readonly', o => o.get(k)),
-    put: (s, k, v) => run(s, 'readwrite', o => o.put(v, k)),
-    del: (s, k) => run(s, 'readwrite', o => o.delete(k)),
-  };
-})();
-// Safari のプライベートモードは Blob をしまえないので、画像は ArrayBuffer で持つ
-const putImg = async (store, id, blob) => idb.put(store, id, { buf: await blob.arrayBuffer(), type: blob.type || 'image/jpeg' });
-const getImg = async (store, id) => {
-  const v = await idb.get(store, id);
-  return v ? new Blob([v.buf], { type: v.type }) : null;
-};
+/* ============ Firebase ============ */
+const fb = initializeApp(firebaseConfig);
+let db;
+try {
+  db = initializeFirestore(fb, {
+    ignoreUndefinedProperties: true,
+    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+  });
+} catch (e) {
+  db = initializeFirestore(fb, { ignoreUndefinedProperties: true, localCache: memoryLocalCache() });
+}
 
+let roomId = null;
+let meta = null;
+let divDocs = new Map();
+let entryDocs = new Map();
+let loaded = {};
+let pending = { div: false, ent: false };
+let unsub = [];
 let S = null;
-const urls = new Map();
-const save = () => idb.put('kv', 'state', S);
+const thumbs = new Map();
+const fulls = new Map();
 
-function defaultState() {
-  return { title: DEFAULT_TITLE, edition: 1, date: todayStr(), divisions: [], grand: null, lastDiv: null };
+const rdoc = (...p) => doc(db, 'rooms', roomId, ...p);
+const rcol = name => collection(db, 'rooms', roomId, name);
+const fail = e => { console.error(e); toast('保存できませんでした（' + (e.code || e.message) + '）', 4000); };
+// オフラインでも手元にはすぐ反映されるので、送信の完了は待たない
+const send = p => { p.catch(fail); };
+
+function listen() {
+  unsub.forEach(f => f());
+  meta = null; divDocs = new Map(); entryDocs = new Map();
+  loaded = {}; pending = { div: false, ent: false };
+  lastSig = '';
+  unsub = [
+    onSnapshot(doc(db, 'rooms', roomId), s => {
+      if (!s.exists() && s.metadata.fromCache) return;
+      meta = s.exists() ? s.data() : null;
+      loaded.meta = true;
+      if (meta) rememberRoom();
+      schedule();
+    }, onErr),
+    onSnapshot(rcol('divisions'), { includeMetadataChanges: true }, s => {
+      divDocs = new Map(s.docs.map(d => [d.id, d.data()]));
+      pending.div = s.metadata.hasPendingWrites;
+      loaded.div = true;
+      schedule();
+    }, onErr),
+    onSnapshot(rcol('entries'), { includeMetadataChanges: true }, s => {
+      entryDocs = new Map(s.docs.map(d => [d.id, d.data()]));
+      for (const v of entryDocs.values()) if (v.photo && v.t) thumbs.set(v.photo, v.t);
+      pending.ent = s.metadata.hasPendingWrites;
+      loaded.ent = true;
+      schedule();
+    }, onErr),
+  ];
+}
+function onErr(e) {
+  console.error(e);
+  app.innerHTML = `<main class="wrap center"><div class="empty"><div class="empty-art">🌀</div><p><b>つながりませんでした</b></p><p>${esc(e.code || e.message)}</p><button class="btn primary" onclick="location.reload()">もう一度</button></div></main>`;
 }
 
-async function loadThumb(id) {
-  if (urls.has(id + 't')) return;
-  const b = await getImg('thumbs', id);
-  if (b) urls.set(id + 't', URL.createObjectURL(b));
+let queued = false;
+function schedule() {
+  if (queued) return;
+  queued = true;
+  requestAnimationFrame(() => {
+    queued = false;
+    if (!loaded.meta || !loaded.div || !loaded.ent) return;
+    if (!meta) return renderMissing();
+    build();
+    render();
+  });
 }
-const thumb = id => urls.get(id + 't') || '';
+
+function build() {
+  const ents = [...entryDocs]
+    .map(([id, v]) => ({ id, div: v.div, photo: v.photo, caption: v.caption || '', at: v.at || 0 }))
+    .sort((a, b) => a.at - b.at);
+  const divs = [...divDocs].filter(([id]) => id !== 'grand')
+    .map(([id, v]) => ({ id, name: v.name, color: COLORS.includes(v.color) ? v.color : COLORS[OLD_COLORS.indexOf(v.color)] || COLORS[0], order: v.order || 0, bracket: v.bracket || null, entries: ents.filter(e => e.div === id) }))
+    .sort((a, b) => a.order - b.order);
+  const g = divDocs.get('grand');
+  S = {
+    title: meta.title || DEFAULT_TITLE,
+    edition: meta.edition || 1,
+    date: meta.date || todayStr(),
+    divisions: divs,
+    grand: g ? { id: 'grand', name: '総合優勝決定戦', color: '#ffc15e', entries: g.entries || [], bracket: g.bracket || null } : null,
+  };
+}
+
+function rememberRoom() {
+  const list = lsGet('rooms', []).filter(r => r.id !== roomId);
+  list.unshift({ id: roomId, title: meta.title || DEFAULT_TITLE, edition: meta.edition || 1, date: meta.date || '' });
+  lsSet('rooms', list.slice(0, 20));
+  lsSet('room', roomId);
+}
+
+function openRoom(id, push = true) {
+  roomId = id;
+  const u = new URL(location.href);
+  u.searchParams.set('r', id);
+  if (push) u.hash = '#/';
+  history[push ? 'pushState' : 'replaceState'](null, '', u);
+  view.tab = null;
+  app.innerHTML = '<main class="wrap center"><div class="loading">読み込み中…</div></main>';
+  listen();
+}
+
+function createRoom(edition = 1) {
+  const id = roomKey();
+  send(setDoc(doc(db, 'rooms', id), { title: DEFAULT_TITLE, edition, date: todayStr(), createdAt: Date.now() }));
+  openRoom(id);
+  return id;
+}
+
+/* ============ 写真 ============ */
+const thumb = id => thumbs.get(id) || '';
 async function fullUrl(id) {
-  if (!urls.has(id + 'f')) {
-    const b = await getImg('photos', id);
-    if (b) urls.set(id + 'f', URL.createObjectURL(b));
+  if (!fulls.has(id)) {
+    try {
+      const s = await getDoc(rdoc('photos', id));
+      if (s.exists()) fulls.set(id, s.data().d);
+    } catch (e) { console.error(e); }
   }
-  return urls.get(id + 'f') || thumb(id);
+  return fulls.get(id) || thumb(id);
+}
+function photoInUse(pid) {
+  return [...entryDocs.values()].some(v => v.photo === pid);
 }
 
-function allEntries() {
-  return [...S.divisions.flatMap(d => d.entries), ...(S.grand ? S.grand.entries : [])];
-}
-async function dropPhotoIfUnused(photoId) {
-  if (allEntries().some(e => e.photo === photoId)) return;
-  await idb.del('photos', photoId);
-  await idb.del('thumbs', photoId);
-  for (const k of ['t', 'f']) {
-    if (urls.has(photoId + k)) { URL.revokeObjectURL(urls.get(photoId + k)); urls.delete(photoId + k); }
-  }
-}
-
-function persist() {
-  try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* なくても動く */ }
-}
-
-/* ============ 写真の取り込み ============ */
-async function decode(file) {
-  const url = URL.createObjectURL(file);
+async function decode(blob) {
+  const url = URL.createObjectURL(blob);
   const img = new Image();
   img.src = url;
   try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw e; }
@@ -118,12 +186,19 @@ function shrink(img, max, q) {
   c.width = Math.max(1, Math.round(w * s));
   c.height = Math.max(1, Math.round(h * s));
   c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-  return new Promise((res, rej) => c.toBlob(b => (b ? res(b) : rej(new Error('toBlob'))), 'image/jpeg', q));
+  return c.toDataURL('image/jpeg', q);
 }
-async function processImage(file) {
-  const { img, url } = await decode(file);
+async function processImage(blob) {
+  const { img, url } = await decode(blob);
   try {
-    return { full: await shrink(img, 1600, 0.86), small: await shrink(img, 480, 0.8) };
+    // Firestore の 1 件は 1MB まで。収まるまで小さくする
+    let max = 1280, q = 0.8, full;
+    do {
+      full = shrink(img, max, q);
+      max = Math.round(max * 0.82);
+      q = Math.max(0.5, q - 0.08);
+    } while (full.length > 880000 && max > 300);
+    return { full, small: shrink(img, 360, 0.72) };
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -139,31 +214,36 @@ function pick(divId, mode) {
 $('#cam').addEventListener('change', e => handleFiles([...e.target.files]));
 $('#album').addEventListener('change', e => handleFiles([...e.target.files]));
 
+function writePhoto(divId, blobData, caption = '', at = Date.now(), ids = {}) {
+  const pid = ids.photo || uid(), eid = ids.entry || uid();
+  const b = writeBatch(db);
+  b.set(rdoc('photos', pid), { d: blobData.full, at });
+  const entry = { div: divId, photo: pid, caption, at, t: blobData.small };
+  b.set(rdoc('entries', eid), entry);
+  send(b.commit());
+  entryDocs.set(eid, entry);
+  thumbs.set(pid, blobData.small);
+  fulls.set(pid, blobData.full);
+  return eid;
+}
+
 async function handleFiles(files) {
-  const d = S.divisions.find(x => x.id === pendingDiv);
-  if (!files.length || !d) return;
+  const divId = pendingDiv;
+  if (!files.length || !getDiv(divId)) return;
   const t = toast(files.length > 1 ? `${files.length}枚を取り込み中…` : '取り込み中…', 0);
   const added = [];
   for (const f of files) {
     try {
-      const { full, small } = await processImage(f);
-      const pid = uid();
-      await putImg('photos', pid, full);
-      await putImg('thumbs', pid, small);
-      urls.set(pid + 't', URL.createObjectURL(small));
-      const e = { id: uid(), photo: pid, caption: '', at: Date.now() };
-      d.entries.push(e);
-      added.push(e);
+      added.push(writePhoto(divId, await processImage(f)));
     } catch (err) {
       console.error('取り込み失敗', err && (err.message || err.name || err));
     }
   }
-  S.lastDiv = d.id;
-  await save();
-  t.close();
-  persist();
+  lsSet('lastDiv', divId);
+  build();
   render();
-  if (added.length) captionSheet(d, added);
+  t.close();
+  if (added.length) captionSheet(divId, added);
   else toast('写真を読み込めませんでした');
 }
 
@@ -248,6 +328,7 @@ function roundName(r, R) {
 
 /* ============ 部門 ============ */
 function getDiv(id) {
+  if (!S) return null;
   if (id === 'grand') {
     if (!S.grand) S.grand = { id: 'grand', name: '総合優勝決定戦', color: '#ffc15e', entries: [], bracket: null };
     return S.grand;
@@ -281,17 +362,53 @@ function notInBracket(d) {
   if (!d.bracket) return [];
   return d.entries.filter(e => !d.bracket.slots.includes(e.id));
 }
-
-/* ============ 画面：トップ ============ */
-function render() {
-  const r = route();
-  if (r.name === 'div') {
-    const d = getDiv(r.id);
-    if (!d) { location.hash = '#/'; return; }
-    renderDiv(d);
+function saveBracket(d, bracket) {
+  d.bracket = bracket;
+  if (d.id === 'grand') {
+    send(setDoc(rdoc('divisions', 'grand'), { name: d.name, color: d.color, order: 1e9, entries: d.entries, bracket }));
   } else {
-    renderHome();
+    send(updateDoc(rdoc('divisions', d.id), { bracket }));
   }
+}
+
+/* ============ 描画 ============ */
+const view = { tab: null };
+let lastKey = '', lastSig = '';
+function route() {
+  const m = /^#\/d\/([^/?]+)/.exec(location.hash);
+  return m ? { name: 'div', id: decodeURIComponent(m[1]) } : { name: 'home' };
+}
+
+function render(force) {
+  if (!S) return;
+  const r = route();
+  let d = null;
+  if (r.name === 'div') {
+    d = getDiv(r.id);
+    if (!d) { location.hash = '#/'; return; }
+    if (!view.tab) view.tab = d.bracket ? 'bracket' : 'entries';
+  }
+  const key = location.hash + '|' + view.tab;
+  const sig = JSON.stringify(S) + (pending.div || pending.ent) + thumbs.size;
+  if (!force && key === lastKey && sig === lastSig) return;
+  const same = key === lastKey;
+  const sc = $('.bracket-scroll');
+  const keepX = same && sc ? sc.scrollLeft : null;
+  lastKey = key;
+  lastSig = sig;
+  if (!same) {
+    // 画面が変わった最初の一回だけ動きをつける（同期のたびに揺れないように）
+    app.classList.add('anim');
+    clearTimeout(render.t);
+    render.t = setTimeout(() => app.classList.remove('anim'), 900);
+  }
+  if (d) renderDiv(d, keepX); else renderHome();
+}
+
+function syncPill() {
+  return pending.div || pending.ent
+    ? '<span class="sync wait"><i></i>送信待ち</span>'
+    : '<button class="sync" data-act="share">☁︎ ふたりで共有中</button>';
 }
 
 function renderHome() {
@@ -303,7 +420,6 @@ function renderHome() {
     const ce = c && entryOf(g, c);
     grand = `
       <a class="grand-card" href="#/d/grand">
-        <div class="gc-rays"></div>
         <div class="gc-kicker">GRAND FINAL</div>
         <div class="gc-name">総合優勝決定戦</div>
         <div class="gc-thumbs">${(ce ? [ce] : champs).map(e => `<img src="${thumb(e.photo)}" alt="">`).join('')}</div>
@@ -319,6 +435,7 @@ function renderHome() {
       <button class="edition" data-act="settings" aria-label="大会の設定">第<b>${esc(S.edition)}</b>回</button>
       <h1 class="title" data-act="settings">${phrases(S.title)}</h1>
       <div class="meta"><span>${esc(fmtDate(S.date))}</span><span class="live"><i></i>開催中</span></div>
+      <div class="sync-row">${syncPill()}</div>
     </header>
     <main class="wrap home">
       ${S.divisions.length ? '' : howto()}
@@ -328,7 +445,10 @@ function renderHome() {
         <button class="add-div" data-act="add-div"><span>＋</span>部門をつくる</button>
       </div>
       ${grand}
-      <div class="foot"><button class="link" data-act="settings">⚙ 大会の設定・バックアップ</button></div>
+      <div class="foot">
+        <button class="link" data-act="share">💌 相手を招待する</button>
+        <button class="link" data-act="settings">⚙ 大会の設定</button>
+      </div>
     </main>
     ${S.divisions.length ? `<div class="fab-bar"><button class="fab" data-act="shoot">📷<span>撮ってエントリー</span></button></div>` : ''}`;
 }
@@ -338,6 +458,7 @@ function howto() {
     <section class="howto">
       <h2>あそびかた</h2>
       <ol>
+        <li><b>相手を招待する</b><span>リンクかQRを送ると、ふたりのスマホで同じ大会になる</span><button class="btn sm primary" data-act="share">💌 招待する</button></li>
         <li><b>部門をつくる</b><span>「ごはん部門」「景色部門」…ふたりで好きに決めよう</span></li>
         <li><b>歩きながら撮る</b><span>「これ幸せ！」と思ったら撮って、部門にエントリー</span></li>
         <li><b>あとでトーナメント</b><span>抽選して1対1で対決。勝ち負けはふたりで話して決める</span></li>
@@ -363,16 +484,8 @@ function divCard(d) {
     </a>`;
 }
 
-/* ============ 画面：部門 ============ */
-const view = { tab: null };
-function route() {
-  const m = /^#\/d\/([^/?]+)/.exec(location.hash);
-  return m ? { name: 'div', id: decodeURIComponent(m[1]) } : { name: 'home' };
-}
-
-function renderDiv(d) {
+function renderDiv(d, keepX) {
   const isG = d.id === 'grand';
-  if (!view.tab) view.tab = d.bracket ? 'bracket' : 'entries';
   const tab = view.tab;
   const count = isG ? (d.bracket ? d.entries : grandCandidates()).length : d.entries.length;
   app.innerHTML = `
@@ -393,14 +506,17 @@ function renderDiv(d) {
         <button class="fab" data-act="shoot-cam">📷<span>撮る</span></button>
         <button class="fab sub" data-act="shoot-album">🖼<span>アルバムから</span></button>
       </div>` : ''}`;
-  if (tab === 'bracket') {
-    const sc = $('.bracket-scroll');
+  const sc = $('.bracket-scroll');
+  if (!sc) return;
+  sc.style.scrollBehavior = 'auto';
+  if (keepX != null) {
+    sc.scrollLeft = keepX;
+  } else {
     const nm = d.bracket && nextMatch(d.bracket);
-    if (sc && nm) {
-      const el = $(`[data-r="${nm[0]}"][data-i="${nm[1]}"]`, sc);
-      if (el) sc.scrollLeft = Math.max(0, el.closest('.round').offsetLeft - 16);
-    }
+    const el = nm && $(`[data-r="${nm[0]}"][data-i="${nm[1]}"]`, sc);
+    if (el) sc.scrollLeft = Math.max(0, el.closest('.round').offsetLeft - 16);
   }
+  sc.style.scrollBehavior = '';
 }
 
 function entriesView(d) {
@@ -508,14 +624,47 @@ function matchCell(d, r, i, R) {
     </div>`;
 }
 
+function renderWelcome() {
+  const rooms = lsGet('rooms', []);
+  app.innerHTML = `
+    <header class="poster">
+      <div class="deco" aria-hidden="true"><span>♡</span><span>✦</span><span>♡</span><span>✦</span></div>
+      <h1 class="title">${phrases(DEFAULT_TITLE)}</h1>
+      <div class="meta"><span>ふたりで撮って、ふたりで決める</span></div>
+    </header>
+    <main class="wrap">
+      <section class="howto welcome">
+        <h2>ふたりの大会をひらこう</h2>
+        <p>大会をひらいたら、招待リンクかQRを相手に送ってね。同じ大会に入れば、どっちが撮った写真もふたりのスマホに出ます。</p>
+        <button class="btn primary big wide" data-act="create">大会をひらく</button>
+        <p class="small">相手から招待リンクをもらった人は、そのリンクを開くだけでOK。</p>
+      </section>
+      ${rooms.length ? `<div class="sec-head"><h2>これまでの大会</h2></div><div class="menu">${rooms.map(r => `<button data-act="open-room" data-id="${esc(r.id)}">第${esc(r.edition)}回 ${esc(r.title)}<small>${esc(fmtDate(r.date))}</small></button>`).join('')}</div>` : ''}
+    </main>`;
+}
+
+function renderMissing() {
+  app.innerHTML = `
+    <main class="wrap center">
+      <div class="empty">
+        <div class="empty-art">🔍</div>
+        <p><b>この大会が見つかりません</b></p>
+        <p>リンクが途中で切れていないか確かめてね。</p>
+        <button class="btn primary" data-act="home-root">はじめの画面へ</button>
+      </div>
+    </main>`;
+}
+
 /* ============ 対戦画面 ============ */
-function openMatch(d, r, i) {
-  const b = d.bracket;
-  const [x, y] = sides(b, r, i);
+function openMatch(divId, r, i) {
+  const cur = () => getDiv(divId);
+  const d0 = cur();
+  if (!d0 || !d0.bracket) return;
+  const [x, y] = sides(d0.bracket, r, i);
   if (!x || !y) return;
-  const R = roundsOf(b);
+  const R = roundsOf(d0.bracket);
   const key = r + '-' + i;
-  const ex = entryOf(d, x), ey = entryOf(d, y);
+  const ex = entryOf(d0, x), ey = entryOf(d0, y);
   const fighter = (e, id) => `
     <button class="fighter" data-pick="${id}">
       <div class="f-photo"><img src="${e ? thumb(e.photo) : ''}" data-photo="${e ? e.photo : ''}" alt=""></div>
@@ -528,13 +677,13 @@ function openMatch(d, r, i) {
   el.innerHTML = `
     <div class="mv-top">
       <button class="mv-x" data-mv="close" aria-label="とじる">✕</button>
-      <div class="mv-round">${roundName(r, R)}<small>${esc(d.name)}${R - 1 - r > 0 ? `・第${i + 1}試合` : ''}</small></div>
+      <div class="mv-round">${roundName(r, R)}<small>${esc(d0.name)}${R - 1 - r > 0 ? `・第${i + 1}試合` : ''}</small></div>
       <span class="mv-x ghost"></span>
     </div>
     <div class="mv-arena">${fighter(ex, x)}<div class="vs"><span>VS</span></div>${fighter(ey, y)}</div>
     <div class="mv-foot">
       <p class="mv-hint">ふたりで話して、勝った方をタップ</p>
-      <textarea class="mv-note" rows="1" placeholder="決め手は？（メモ・なくてもOK）">${esc(b.notes[key] || '')}</textarea>
+      <textarea class="mv-note" rows="1" placeholder="決め手は？（メモ・なくてもOK）">${esc(d0.bracket.notes[key] || '')}</textarea>
       <div class="row">
         <button class="btn ghost" data-mv="undo">取り消す</button>
         <button class="btn primary" data-mv="next">次の試合へ →</button>
@@ -547,7 +696,20 @@ function openMatch(d, r, i) {
   });
 
   const note = $('.mv-note', el);
+  const edit = fn => {
+    const d = cur();
+    if (!d || !d.bracket) return;
+    const b = structuredClone(d.bracket);
+    fn(b);
+    tidy(b);
+    const v = note.value.trim();
+    if (v && winner(b, r, i)) b.notes[key] = v; else if (!v) delete b.notes[key];
+    if (JSON.stringify(b) !== JSON.stringify(d.bracket)) saveBracket(d, b);
+  };
   const sync = () => {
+    const d = cur();
+    const b = d && d.bracket;
+    if (!b) return;
     const w = winner(b, r, i);
     el.classList.toggle('decided', !!w);
     $$('.fighter', el).forEach(f => {
@@ -555,29 +717,21 @@ function openMatch(d, r, i) {
       f.classList.toggle('lose', !!w && w !== f.dataset.pick);
     });
     $('[data-mv="undo"]', el).disabled = !w;
-    const last = r === R - 1;
-    $('[data-mv="next"]', el).textContent = !w ? 'あとで決める' : last ? '優勝を見る 👑' : nextMatch(b) ? '次の試合へ →' : 'トーナメント表へ';
-  };
-  const keepNote = () => {
-    const v = note.value.trim();
-    if (v) b.notes[key] = v; else delete b.notes[key];
+    $('[data-mv="next"]', el).textContent = !w ? 'あとで決める' : r === R - 1 ? '優勝を見る 👑' : nextMatch(b) ? '次の試合へ →' : 'トーナメント表へ';
   };
   const close = after => {
-    keepNote();
-    save();
+    edit(() => {});
     el.classList.remove('in');
-    setTimeout(() => { el.remove(); render(); after && after(); }, 220);
+    setTimeout(() => { el.remove(); render(true); after && after(); }, 220);
   };
   sync();
 
   el.addEventListener('click', ev => {
     const f = ev.target.closest('[data-pick]');
     if (f) {
-      const already = b.w[key] === f.dataset.pick;
-      b.w[key] = f.dataset.pick;
-      tidy(b);
-      keepNote();
-      save();
+      const d = cur();
+      const already = d && d.bracket && d.bracket.w[key] === f.dataset.pick;
+      edit(b => { b.w[key] = f.dataset.pick; });
       sync();
       if (!already && navigator.vibrate) navigator.vibrate(30);
       return;
@@ -585,19 +739,21 @@ function openMatch(d, r, i) {
     const a = ev.target.closest('[data-mv]');
     if (!a) return;
     if (a.dataset.mv === 'close') close();
-    if (a.dataset.mv === 'undo') { delete b.w[key]; tidy(b); save(); sync(); }
+    if (a.dataset.mv === 'undo') { edit(b => { delete b.w[key]; delete b.notes[key]; }); note.value = ''; sync(); }
     if (a.dataset.mv === 'next') {
-      const w = winner(b, r, i);
-      if (w && r === R - 1) return close(() => showChampion(d));
-      const nm = w && nextMatch(b);
-      close(nm ? () => openMatch(d, nm[0], nm[1]) : null);
+      const d = cur();
+      const w = d && d.bracket && winner(d.bracket, r, i);
+      if (w && r === R - 1) return close(() => showChampion(divId));
+      const nm = w && nextMatch(d.bracket);
+      close(nm ? () => openMatch(divId, nm[0], nm[1]) : null);
     }
   });
 }
 
 /* ============ 優勝 ============ */
-function showChampion(d) {
-  const c = champion(d.bracket);
+function showChampion(divId) {
+  const d = getDiv(divId);
+  const c = d && champion(d.bracket);
   const e = c && entryOf(d, c);
   if (!e) return;
   const isG = d.id === 'grand';
@@ -613,7 +769,7 @@ function showChampion(d) {
       <div class="ch-title">第${esc(S.edition)}回 ${phrases(S.title)}</div>
       <div class="ch-div">${esc(d.name)}</div>
       <div class="ch-big">${isG ? '総合優勝' : '優勝'}</div>
-      <div class="ch-frame"><img src="${thumb(e.photo)}" data-photo="${e.photo}" alt=""><span class="crown">👑</span></div>
+      <div class="ch-frame"><img src="${thumb(e.photo)}" alt=""><span class="crown">👑</span></div>
       <div class="ch-cap">${esc(e.caption || 'ひとことなし')}${e.from ? `<small>${esc(e.from)}代表</small>` : ''}</div>
       <div class="ch-date">${esc(fmtDate(S.date))}</div>
       <button class="btn primary big" data-x>おめでとう！</button>
@@ -699,15 +855,20 @@ async function addDivision() {
     chips: PRESETS.filter(p => !have.has(p)).slice(0, 8),
   });
   if (!name) return;
-  const d = { id: uid(), name, color: COLORS[S.divisions.length % COLORS.length], entries: [], bracket: null };
-  S.divisions.push(d);
-  await save();
+  const id = uid();
+  const order = S.divisions.reduce((m, d) => Math.max(m, d.order), 0) + 1;
+  const data = { name, color: COLORS[S.divisions.length % COLORS.length], order, bracket: null };
+  send(setDoc(rdoc('divisions', id), data));
+  // 同期の知らせより先に画面を移るので、手元にも先に入れておく
+  divDocs.set(id, data);
+  build();
   view.tab = 'entries';
-  location.hash = '#/d/' + encodeURIComponent(d.id);
+  location.hash = '#/d/' + encodeURIComponent(id);
 }
 
 function chooseDivisionThenShoot() {
-  const list = S.divisions.slice().sort((a, b) => (b.id === S.lastDiv) - (a.id === S.lastDiv));
+  const last = lsGet('lastDiv', null);
+  const list = S.divisions.slice().sort((a, b) => (b.id === last) - (a.id === last));
   const s = openSheet(`
     <h3>どの部門にエントリー？</h3>
     <div class="pick-list">
@@ -726,22 +887,23 @@ function chooseDivisionThenShoot() {
   });
 }
 
-function captionSheet(d, added) {
+function captionSheet(divId, eids) {
+  const d = getDiv(divId);
   const s = openSheet(`
-    <h3>${esc(d.name)}にエントリー！</h3>
+    <h3>${esc(d ? d.name : '')}にエントリー！</h3>
     <p class="sheet-p">ひとことつけると、あとの対決が盛り上がる（なくてもOK）</p>
     <div class="cap-list">
-      ${added.map(e => `
-        <label class="cap-row"><img src="${thumb(e.photo)}" alt=""><input class="inp" data-cap="${e.id}" maxlength="40" placeholder="例：たい焼きのしっぽ" enterkeyhint="done"></label>`).join('')}
+      ${eids.map(id => {
+        const v = entryDocs.get(id);
+        return `<label class="cap-row"><img src="${v ? thumb(v.photo) : ''}" alt=""><input class="inp" data-cap="${id}" maxlength="40" placeholder="例：たい焼きのしっぽ" enterkeyhint="done"></label>`;
+      }).join('')}
     </div>
     <button class="btn primary wide" data-close>OK</button>`, {
     onClose: () => {
       $$('[data-cap]', s.el).forEach(i => {
-        const e = entryOf(d, i.dataset.cap);
-        if (e) e.caption = i.value.trim();
+        const v = i.value.trim();
+        if (v && entryDocs.has(i.dataset.cap)) send(updateDoc(rdoc('entries', i.dataset.cap), { caption: v }));
       });
-      save();
-      render();
     },
   });
   $$('[data-cap]', s.el).forEach((inp, k, all) => {
@@ -756,14 +918,17 @@ function captionSheet(d, added) {
 async function leaveBracket(d, e, verb) {
   if (!d.bracket || !d.bracket.slots.includes(e.id)) return true;
   const ok = await ask({
-    title: `トーナメントに出場中の写真です`, body: `${verb}と、この部門のトーナメントは抽選からやり直しになります。`,
-    ok: `${verb}`, danger: true,
+    title: 'トーナメントに出場中の写真です', body: `${verb}と、この部門のトーナメントは抽選からやり直しになります。`,
+    ok: verb, danger: true,
   });
-  if (ok) d.bracket = null;
+  if (ok) saveBracket(d, null);
   return ok;
 }
 
-async function entrySheet(d, e) {
+function entrySheet(divId, eid) {
+  const d = getDiv(divId);
+  const e = d && entryOf(d, eid);
+  if (!e) return;
   const others = S.divisions.filter(x => x.id !== d.id);
   const s = openSheet(`
     <div class="es-photo"><img src="${thumb(e.photo)}" alt=""></div>
@@ -776,11 +941,9 @@ async function entrySheet(d, e) {
       <button class="btn danger" data-del>削除</button>
       <button class="btn primary" data-close>OK</button>
     </div>`, {
-    cls: 'tall',
     onClose: () => {
-      e.caption = $('[data-cap]', s.el).value.trim();
-      save();
-      render();
+      const v = $('[data-cap]', s.el).value.trim();
+      if (v !== e.caption && entryDocs.has(e.id)) send(updateDoc(rdoc('entries', e.id), { caption: v }));
     },
   });
   fullUrl(e.photo).then(u => { $('.es-photo img', s.el).src = u; });
@@ -790,30 +953,25 @@ async function entrySheet(d, e) {
   s.el.addEventListener('click', async ev => {
     const mv = ev.target.closest('[data-move]');
     if (mv) {
-      e.caption = $('[data-cap]', s.el).value.trim();
       s.close();
       const to = getDiv(mv.dataset.move);
       if (!(await leaveBracket(d, e, 'うつす'))) return;
-      d.entries = d.entries.filter(x => x !== e);
-      to.entries.push(e);
-      await save();
-      render();
+      send(updateDoc(rdoc('entries', e.id), { div: to.id }));
       toast(`${to.name}へうつしました`);
     }
     if (ev.target.closest('[data-del]')) {
       s.close();
       const inB = d.bracket && d.bracket.slots.includes(e.id);
-      if (!inB && !(await ask({ title: 'この写真を削除する？', body: 'この端末から消えます。', ok: '削除', danger: true }))) return;
+      if (!inB && !(await ask({ title: 'この写真を削除する？', body: 'ふたりのスマホから消えます。', ok: '削除', danger: true }))) return;
       if (!(await leaveBracket(d, e, '削除する'))) return;
-      d.entries = d.entries.filter(x => x !== e);
-      await save();
-      await dropPhotoIfUnused(e.photo);
-      render();
+      send(deleteDoc(rdoc('entries', e.id)));
+      entryDocs.delete(e.id);
+      if (!photoInUse(e.photo)) send(deleteDoc(rdoc('photos', e.photo)));
     }
   });
 }
 
-async function divMenu(d) {
+function divMenu(d) {
   const s = openSheet(`
     <h3>${esc(d.name)}</h3>
     <div class="menu">
@@ -828,27 +986,31 @@ async function divMenu(d) {
     s.close();
     if (m.dataset.m === 'rename') {
       const n = await promptText({ title: '部門の名前', value: d.name });
-      if (n) { d.name = n; await save(); render(); }
+      if (n) send(updateDoc(rdoc('divisions', d.id), { name: n }));
     }
     if (m.dataset.m === 'reset') redraw(d);
     if (m.dataset.m === 'delete') {
-      const ok = await ask({ title: `「${d.name}」を削除する？`, body: `写真${d.entries.length}枚とトーナメントの結果も消えます。`, ok: '削除', danger: true });
+      const ok = await ask({ title: `「${d.name}」を削除する？`, body: `写真${d.entries.length}枚とトーナメントの結果も、ふたりのスマホから消えます。`, ok: '削除', danger: true });
       if (!ok) return;
-      S.divisions = S.divisions.filter(x => x !== d);
-      await save();
-      for (const e of d.entries) await dropPhotoIfUnused(e.photo);
+      const b = writeBatch(db);
+      b.delete(rdoc('divisions', d.id));
+      for (const en of d.entries) {
+        b.delete(rdoc('entries', en.id));
+        entryDocs.delete(en.id);
+      }
+      for (const en of d.entries) if (!photoInUse(en.photo)) b.delete(rdoc('photos', en.photo));
+      send(b.commit());
       location.hash = '#/';
     }
   });
 }
 
-async function draw(d) {
+function draw(d) {
   if (d.id === 'grand') d.entries = grandCandidates();
   if (d.entries.length < 2) return;
-  d.bracket = makeBracket(d.entries);
-  await save();
+  saveBracket(d, makeBracket(d.entries));
   view.tab = 'bracket';
-  render();
+  render(true);
   app.classList.add('drawn');
   setTimeout(() => app.classList.remove('drawn'), 1200);
   toast('組み合わせが決まりました！');
@@ -860,11 +1022,52 @@ async function redraw(d) {
     const ok = await ask({ title: '抽選からやり直す？', body: `ここまでの${p.done}試合の結果は消えます。写真は消えません。`, ok: 'やり直す', danger: true });
     if (!ok) return;
   }
-  await draw(d);
+  draw(getDiv(d.id));
 }
 
-/* ============ 設定・バックアップ ============ */
+/* ============ 招待 ============ */
+const inviteUrl = () => `${location.origin}${location.pathname}?r=${roomId}`;
+
+function loadQr() {
+  if (window.qrcode) return Promise.resolve();
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js';
+    s.onload = res;
+    s.onerror = rej;
+    document.head.appendChild(s);
+  });
+}
+
+function shareSheet() {
+  const url = inviteUrl();
+  const s = openSheet(`
+    <h3>相手を招待する</h3>
+    <p class="sheet-p">このリンクを開いた人は、同じ大会に入れます。撮った写真も勝敗も、ふたりのスマホに出ます。</p>
+    <div class="qr"><div class="qr-box">QRを準備中…</div><small>となりにいるなら、相手のカメラでこれを読んでね</small></div>
+    <div class="url-box">${esc(url)}</div>
+    ${navigator.share ? '<button class="btn primary wide" data-sh>💌 リンクを送る（LINEなど）</button>' : ''}
+    <button class="btn ${navigator.share ? '' : 'primary'} wide" data-copy>リンクをコピー</button>
+    <p class="sheet-p small">リンクを知っている人なら誰でも見られるので、ふたり以外には送らないでね。</p>`);
+  loadQr().then(() => {
+    const q = window.qrcode(0, 'M');
+    q.addData(url);
+    q.make();
+    $('.qr-box', s.el).innerHTML = q.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
+  }).catch(() => { $('.qr', s.el).remove(); });
+  s.el.addEventListener('click', async e => {
+    if (e.target.closest('[data-sh]')) {
+      try { await navigator.share({ title: S ? S.title : DEFAULT_TITLE, text: 'いっしょに選手権やろう！', url }); } catch (err) { /* やめた */ }
+    }
+    if (e.target.closest('[data-copy]')) {
+      try { await navigator.clipboard.writeText(url); toast('コピーしました'); } catch (err) { toast('コピーできませんでした'); }
+    }
+  });
+}
+
+/* ============ 設定・取り込み ============ */
 function settingsSheet() {
+  const rooms = lsGet('rooms', []).filter(r => r.id !== roomId);
   const s = openSheet(`
     <h3>大会の設定</h3>
     <label class="lbl">大会名</label>
@@ -873,127 +1076,144 @@ function settingsSheet() {
       <div><label class="lbl">第◯回</label><input class="inp" data-f="edition" type="number" min="1" inputmode="numeric" value="${esc(S.edition)}"></div>
       <div><label class="lbl">開催日</label><input class="inp" data-f="date" type="date" value="${esc(S.date)}"></div>
     </div>
-    <h3 class="mt">バックアップ・ふたりの写真をあわせる</h3>
-    <p class="sheet-p">写真はこの端末の中だけに保存されます。バックアップを相手に送って「読み込む」と、同じ名前の部門どうしで写真が合体します。</p>
+    <h3 class="mt">ほかの大会</h3>
     <div class="menu">
-      <button data-b="export">📦 バックアップをつくる・送る</button>
-      <button data-b="import">📥 バックアップを読み込む</button>
+      <button data-b="new">🎉 新しい大会をひらく（第${esc(S.edition + 1)}回）</button>
+      ${rooms.map(r => `<button data-room="${esc(r.id)}">第${esc(r.edition)}回 ${esc(r.title)}<small>${esc(fmtDate(r.date))}</small></button>`).join('')}
+      <button data-b="import">📥 前のバックアップを読み込む</button>
     </div>
     <button class="btn primary wide" data-close>OK</button>`, {
     onClose: () => {
       const v = f => $(`[data-f="${f}"]`, s.el).value.trim();
-      S.title = v('title') || DEFAULT_TITLE;
-      S.edition = Math.max(1, parseInt(v('edition'), 10) || 1);
-      S.date = v('date') || todayStr();
-      save();
-      render();
+      const next = { title: v('title') || DEFAULT_TITLE, edition: Math.max(1, parseInt(v('edition'), 10) || 1), date: v('date') || todayStr() };
+      if (next.title !== S.title || next.edition !== S.edition || next.date !== S.date) send(updateDoc(doc(db, 'rooms', roomId), next));
     },
   });
-  s.el.addEventListener('click', e => {
+  s.el.addEventListener('click', async e => {
     const b = e.target.closest('[data-b]');
+    const r = e.target.closest('[data-room]');
+    if (r) { s.close(); openRoom(r.dataset.room); }
     if (!b) return;
-    if (b.dataset.b === 'export') exportBackup();
+    if (b.dataset.b === 'new') {
+      s.close();
+      const ok = await ask({ title: `第${S.edition + 1}回をひらく？`, body: '今の大会はそのまま残って、設定からいつでも戻れます。新しい大会のリンクは、また相手に送ってね。', ok: 'ひらく' });
+      if (ok) createRoom(S.edition + 1);
+    }
     if (b.dataset.b === 'import') { const i = $('#importer'); i.value = ''; i.click(); }
   });
 }
 
-const toDataURL = blob => new Promise((res, rej) => {
-  const r = new FileReader();
-  r.onload = () => res(r.result);
-  r.onerror = () => rej(r.error);
-  r.readAsDataURL(blob);
-});
-
-async function exportBackup() {
-  const t = toast('まとめています…', 0);
-  const photos = {};
-  for (const id of new Set(allEntries().map(e => e.photo))) {
-    const f = await getImg('photos', id), th = await getImg('thumbs', id);
-    if (f) photos[id] = { f: await toDataURL(f), t: th ? await toDataURL(th) : null };
+// 前の版（端末だけに保存）のデータやバックアップを、今の大会に入れる
+async function importData(st, getBlob) {
+  const t = toast('取り込み中…', 0);
+  let added = 0;
+  let order = S.divisions.reduce((m, d) => Math.max(m, d.order), 0);
+  const known = new Set([...entryDocs.values()].map(v => v.photo));
+  for (const dd of st.divisions || []) {
+    let target = S.divisions.find(x => x.id === dd.id) || S.divisions.find(x => x.name === dd.name);
+    const fresh = !target;
+    if (fresh) {
+      target = { id: dd.id || uid() };
+      const k = OLD_COLORS.indexOf(dd.color);
+      send(setDoc(rdoc('divisions', target.id), { name: dd.name, color: k >= 0 ? COLORS[k] : COLORS.includes(dd.color) ? dd.color : COLORS[order % COLORS.length], order: ++order, bracket: null }));
+    }
+    const ok = new Set();
+    for (const en of dd.entries || []) {
+      if (entryDocs.has(en.id) || known.has(en.photo)) continue;
+      try {
+        const blob = await getBlob(en.photo);
+        if (!blob) continue;
+        writePhoto(target.id, await processImage(blob), en.caption || '', en.at || Date.now(), { photo: en.photo, entry: en.id });
+        known.add(en.photo);
+        ok.add(en.id);
+        added++;
+      } catch (err) { console.error(err); }
+    }
+    if (fresh && dd.bracket && dd.bracket.slots.every(x => !x || ok.has(x))) {
+      send(updateDoc(rdoc('divisions', target.id), { bracket: dd.bracket }));
+    }
   }
-  const name = `しあわせ選手権-${S.date}.json`;
-  const blob = new Blob([JSON.stringify({ app: 'shiawase-senshuken', v: 1, state: S, photos })], { type: 'application/json' });
   t.close();
-  const file = new File([blob], name, { type: 'application/json' });
-  const canShare = navigator.canShare && navigator.canShare({ files: [file] });
-  // 共有はタップの直後でないと断られるので、もう一度押してもらう
-  const s = openSheet(`
-    <h3>バックアップができました</h3>
-    <p class="sheet-p">${Object.keys(photos).length}枚・${(blob.size / 1048576).toFixed(1)}MB。AirDrop や LINE で相手に送るか、「ファイル」に保存してね。</p>
-    ${canShare ? '<button class="btn primary wide" data-share>送る・保存する</button>' : ''}
-    <button class="btn ${canShare ? 'ghost' : 'primary'} wide" data-dl>ダウンロード</button>
-    <button class="btn ghost wide" data-close>とじる</button>`);
-  s.el.addEventListener('click', async e => {
-    if (e.target.closest('[data-share]')) {
-      try { await navigator.share({ files: [file], title: name }); s.close(); } catch (err) { if (err.name !== 'AbortError') toast('送れませんでした。ダウンロードを試してね'); }
-    }
-    if (e.target.closest('[data-dl]')) {
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-    }
-  });
+  toast(added ? `${added}枚を取り込みました` : '新しい写真はありませんでした', 3000);
 }
 
 $('#importer').addEventListener('change', async e => {
   const f = e.target.files[0];
-  if (!f) return;
-  const t = toast('読み込み中…', 0);
+  if (!f || !S) return;
   try {
     const data = JSON.parse(await f.text());
     if (data.app !== 'shiawase-senshuken' || !data.state) throw new Error('format');
-    for (const [id, p] of Object.entries(data.photos || {})) {
-      if (!(await idb.get('thumbs', id))) {
-        const fb = await (await fetch(p.f)).blob();
-        await putImg('photos', id, fb);
-        await putImg('thumbs', id, p.t ? await (await fetch(p.t)).blob() : fb);
-      }
-      await loadThumb(id);
-    }
-    const wasEmpty = !S.divisions.length;
-    let added = 0;
-    for (const dd of data.state.divisions || []) {
-      const mine = S.divisions.find(x => x.id === dd.id) || S.divisions.find(x => x.name === dd.name);
-      if (!mine) {
-        S.divisions.push(dd);
-        added += dd.entries.length;
-        continue;
-      }
-      for (const en of dd.entries) {
-        if (!allEntries().some(x => x.id === en.id || x.photo === en.photo)) { mine.entries.push(en); added++; }
-      }
-    }
-    if (wasEmpty) {
-      S.title = data.state.title || S.title;
-      S.edition = data.state.edition || S.edition;
-      S.date = data.state.date || S.date;
-      if (data.state.grand) S.grand = data.state.grand;
-    }
-    await save();
-    persist();
-    t.close();
     $$('.scrim').forEach(x => x.remove());
-    render();
-    toast(added ? `${added}枚を取り込みました` : '新しい写真はありませんでした', 3000);
+    await importData(data.state, async id => {
+      const p = data.photos && data.photos[id];
+      return p ? (await fetch(p.f)).blob() : null;
+    });
   } catch (err) {
     console.error(err);
-    t.close();
     toast('このファイルは読み込めませんでした', 3000);
   }
 });
+
+// 同期の前の版で、この端末だけに保存していたデータ
+async function legacyData() {
+  try {
+    if (!indexedDB.databases) return null;
+    const list = await indexedDB.databases();
+    if (!list.some(x => x.name === 'shiawase-senshuken')) return null;
+    const ldb = await new Promise((res, rej) => {
+      const r = indexedDB.open('shiawase-senshuken');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    const get = (store, k) => new Promise((res, rej) => {
+      const q = ldb.transaction(store, 'readonly').objectStore(store).get(k);
+      q.onsuccess = () => res(q.result);
+      q.onerror = () => rej(q.error);
+    });
+    const st = await get('kv', 'state');
+    const n = st ? st.divisions.reduce((a, d) => a + d.entries.length, 0) : 0;
+    if (!n) return null;
+    return {
+      st, n,
+      getBlob: async id => {
+        const v = await get('photos', id);
+        return v ? (v.buf ? new Blob([v.buf], { type: v.type }) : v) : null;
+      },
+    };
+  } catch (e) {
+    console.error(e);
+    return null;
+  }
+}
+
+async function offerLegacy() {
+  const asked = 'legacyAsked-' + roomId;
+  if (lsGet('legacyDone', false) || lsGet(asked, false)) return;
+  const L = await legacyData();
+  if (!L) return;
+  for (let k = 0; !S && k < 40; k++) await new Promise(r => setTimeout(r, 250));
+  if (!S) return;
+  lsSet(asked, true);
+  const ok = await ask({ title: `この端末に写真が${L.n}枚残っています`, body: '共有できるようになる前に撮った写真です。この大会に入れますか？', ok: '入れる', cancel: 'あとで' });
+  if (!ok) return;
+  await importData(L.st, L.getBlob);
+  lsSet('legacyDone', true);
+}
 
 /* ============ 操作の受け口 ============ */
 app.addEventListener('click', async e => {
   const t = e.target.closest('[data-act]');
   if (!t) return;
+  const act = t.dataset.act;
+  if (act === 'create') { createRoom(); setTimeout(offerLegacy, 1200); return; }
+  if (act === 'open-room') { openRoom(t.dataset.id); return; }
+  if (act === 'home-root') { lsSet('room', null); history.pushState(null, '', location.pathname); boot(); return; }
+  if (!S) return;
   const r = route();
   const d = r.name === 'div' ? getDiv(r.id) : null;
-  switch (t.dataset.act) {
+  switch (act) {
     case 'settings': settingsSheet(); break;
+    case 'share': shareSheet(); break;
     case 'add-div': addDivision(); break;
     case 'shoot': S.divisions.length ? chooseDivisionThenShoot() : addDivision(); break;
     case 'shoot-cam': pick(d.id, 'cam'); break;
@@ -1002,32 +1222,34 @@ app.addEventListener('click', async e => {
     case 'div-menu': divMenu(d); break;
     case 'draw': draw(d); break;
     case 'redraw': redraw(d); break;
-    case 'match': openMatch(d, +t.dataset.r, +t.dataset.i); break;
-    case 'next': { const nm = nextMatch(d.bracket); if (nm) openMatch(d, nm[0], nm[1]); break; }
-    case 'entry': { const en = entryOf(d, t.dataset.id); if (en) entrySheet(d, en); break; }
-    case 'champion': showChampion(d); break;
+    case 'match': openMatch(d.id, +t.dataset.r, +t.dataset.i); break;
+    case 'next': { const nm = nextMatch(d.bracket); if (nm) openMatch(d.id, nm[0], nm[1]); break; }
+    case 'entry': entrySheet(d.id, t.dataset.id); break;
+    case 'champion': showChampion(d.id); break;
   }
 });
 
 window.addEventListener('hashchange', () => {
   view.tab = null;
   $$('#layer > *').forEach(x => x.remove());
-  render();
+  render(true);
   window.scrollTo(0, 0);
 });
+window.addEventListener('popstate', () => boot());
 
-(async function boot() {
-  try {
-    S = (await idb.get('kv', 'state')) || defaultState();
-  } catch (e) {
-    console.error(e);
-    S = defaultState();
-    toast('この環境では保存できないかも（プライベートモード？）', 4000);
+function boot() {
+  const q = new URLSearchParams(location.search).get('r');
+  const id = q || lsGet('room', null);
+  if (!id) {
+    unsub.forEach(f => f());
+    unsub = [];
+    S = null;
+    roomId = null;
+    renderWelcome();
+    return;
   }
-  for (const d of S.divisions) {
-    const k = OLD_COLORS.indexOf(d.color);
-    if (k >= 0) d.color = COLORS[k];
-  }
-  await Promise.all([...new Set(allEntries().map(e => e.photo))].map(loadThumb));
-  render();
-})();
+  if (id === roomId && S) { render(true); return; }
+  openRoom(id, false);
+  setTimeout(offerLegacy, 1500);
+}
+boot();
