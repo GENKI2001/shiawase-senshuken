@@ -408,7 +408,7 @@ function render(force) {
 function syncPill() {
   return pending.div || pending.ent
     ? '<span class="sync wait"><i></i>送信待ち</span>'
-    : '<button class="sync" data-act="share">☁︎ ふたりで共有中</button>';
+    : '<span class="sync">ふたりで共有中</span>';
 }
 
 function renderHome() {
@@ -436,6 +436,7 @@ function renderHome() {
       <h1 class="title" data-act="settings">${phrases(S.title)}</h1>
       <div class="meta"><span>${esc(fmtDate(S.date))}</span><span class="live"><i></i>開催中</span></div>
       <div class="sync-row">${syncPill()}</div>
+      <button class="btn invite" data-act="share">相手を招待する</button>
     </header>
     <main class="wrap home">
       ${S.divisions.length ? '' : howto()}
@@ -446,7 +447,6 @@ function renderHome() {
       </div>
       ${grand}
       <div class="foot">
-        <button class="link" data-act="share">💌 相手を招待する</button>
         <button class="link" data-act="settings">⚙ 大会の設定</button>
       </div>
     </main>
@@ -458,7 +458,7 @@ function howto() {
     <section class="howto">
       <h2>あそびかた</h2>
       <ol>
-        <li><b>相手を招待する</b><span>リンクかQRを送ると、ふたりのスマホで同じ大会になる</span><button class="btn sm primary" data-act="share">💌 招待する</button></li>
+        <li><b>相手を招待する</b><span>上の「相手を招待する」からリンクかQRを送ると、ふたりのスマホで同じ大会になる</span></li>
         <li><b>部門をつくる</b><span>「ごはん部門」「景色部門」…ふたりで好きに決めよう</span></li>
         <li><b>歩きながら撮る</b><span>「これ幸せ！」と思ったら撮って、部門にエントリー</span></li>
         <li><b>あとでトーナメント</b><span>抽選して1対1で対決。勝ち負けはふたりで話して決める</span></li>
@@ -1046,7 +1046,7 @@ function shareSheet() {
     <p class="sheet-p">このリンクを開いた人は、同じ大会に入れます。撮った写真も勝敗も、ふたりのスマホに出ます。</p>
     <div class="qr"><div class="qr-box">QRを準備中…</div><small>となりにいるなら、相手のカメラでこれを読んでね</small></div>
     <div class="url-box">${esc(url)}</div>
-    ${navigator.share ? '<button class="btn primary wide" data-sh>💌 リンクを送る（LINEなど）</button>' : ''}
+    ${navigator.share ? '<button class="btn primary wide" data-sh>リンクを送る（LINEなど）</button>' : ''}
     <button class="btn ${navigator.share ? '' : 'primary'} wide" data-copy>リンクをコピー</button>
     <p class="sheet-p small">リンクを知っている人なら誰でも見られるので、ふたり以外には送らないでね。</p>`);
   loadQr().then(() => {

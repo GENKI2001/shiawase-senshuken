@@ -707,7 +707,15 @@ input[type="date"].inp { min-height: 48px; }
 .es-photo img { width: 100%; max-height: 52svh; object-fit: contain; margin: 0 auto; }
 
 /* ---------- 共有 ---------- */
-.sync-row { margin-top: 10px; }
+.sync-row { margin-top: 8px; }
+.btn.invite {
+  margin-top: 14px;
+  padding: 11px 26px;
+  background: #fff;
+  color: var(--pink-d);
+  font-family: var(--display); font-weight: 400; font-size: 15px;
+  box-shadow: 0 6px 16px rgba(239, 111, 136, .22);
+}
 .sync {
   display: inline-flex; align-items: center; gap: 6px;
   border: 0; background: rgba(255, 255, 255, .7);
@@ -718,7 +726,6 @@ input[type="date"].inp { min-height: 48px; }
 .sync.wait { color: #c9901c; }
 .sync.wait i { width: 6px; height: 6px; border-radius: 50%; background: var(--yellow); animation: blink 1s ease-in-out infinite; }
 .foot { display: flex; justify-content: center; gap: 18px; flex-wrap: wrap; }
-.howto li .btn { margin-top: 8px; }
 .welcome p { color: var(--muted); font-size: 14px; font-weight: 700; margin: 0 0 16px; }
 .welcome .btn { margin-bottom: 14px; }
 .small { font-size: 12.5px !important; }
